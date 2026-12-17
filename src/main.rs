@@ -91,7 +91,8 @@ fn orchard_receiver_bytes(item: &Receiver) -> Option<[u8; 43]> {
 /// Ironwood defines no receiver of its own: ZIP 229 states that adding the Ironwood pool
 /// "does not change address structures or encodings", and that Orchard key material grants
 /// authority over notes in both pools. ZIP 316 leaves 0x04 unassigned, so gating on it
-/// would reject every address a real wallet produces.
+/// would reject every address a real wallet produces. (Since NU8, ZIP 273 gives 0x04 to a
+/// post-quantum P2SH receiver, which is transparent: still no Ironwood receiver.)
 fn orchard_address_from_ua(ua: &Address) -> Option<orchard::Address> {
     let raw = ua.items().iter().find_map(orchard_receiver_bytes)?;
     Option::from(orchard::Address::from_raw_address_bytes(&raw))
@@ -114,7 +115,16 @@ fn orchard_address_from_ua(ua: &Address) -> Option<orchard::Address> {
 /// For the same reason only ZIP 316 Revision 0 (`u1…`) is accepted. The circuit is built
 /// on zcash_address 0.13, which knows no other: it cannot decode the Revision 2 addresses
 /// (`zu1…`, `tu1…`) this crate version can.
+///
+/// Likewise only the lowercase form is accepted. zcash_address 0.15 decodes an
+/// all-uppercase encoding as its lowercase form; 0.13 reads its HRP as `U` and rejects it
+/// as an unknown prefix. Every other change since 0.13 that touches a Revision 0 address
+/// only rejects more (post-quantum P2SH item checks, nonzero Bech32m padding bits, an
+/// unknown item no longer counting as shielded), which is the safe direction.
 fn address_is_valid(address: &str, network: Network) -> bool {
+    if address.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
     match Address::decode(address) {
         Ok((net, revision, ua)) => {
             revision == Revision::R0
@@ -807,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_address_that_is_not_lowercase() {
+        // zcash_address 0.15 decodes the all-uppercase form; the circuit's 0.13 does not, so a
+        // batch that carried one could not be proved. Mixed case is invalid Bech32m anyway.
+        let address = ua(vec![orchard_receiver(0x16)], NetworkType::Main);
+        assert!(address_is_valid(&address, Network::MainNetwork), "{address}");
+
+        let upper = address.to_ascii_uppercase();
+        assert!(UnifiedAddress::decode(&upper).is_ok(), "{upper} does not decode");
+        assert!(!address_is_valid(&upper, Network::MainNetwork), "accepted {upper}");
+
+        let mixed = format!("U{}", &address[1..]);
+        assert!(!address_is_valid(&mixed, Network::MainNetwork), "accepted {mixed}");
+    }
+
+    #[test]
     fn rejects_an_orchard_receiver_that_is_not_a_curve_point() {
         // Stricter than the circuit, which only checks the receiver is present. Pinned so
         // the extra strictness is a decision rather than an accident: it may only ever be
@@ -933,7 +958,8 @@ mod tests {
     fn knows_the_network_upgrades_that_are_active() {
         // A transaction of an upgrade these crates do not know, or know by a placeholder id,
         // fails to parse, and no block from the upgrade on can be scanned: NU7 on mainnet, which
-        // zcash_protocol 0.10 had at 0xffffffff and without a height.
+        // zcash_protocol 0.10 had at 0xffffffff and without a height; NU8 likewise, which
+        // zcash_protocol 0.11 did not know at all.
         let id = |network: Network, height: u32| {
             u32::from(BranchId::for_height(&network, BlockHeight::from_u32(height)))
         };
@@ -941,6 +967,10 @@ mod tests {
         assert_eq!(id(Network::MainNetwork, 3_543_405), 0x7719_0ad9);
         assert_eq!(id(Network::TestNetwork, 4_465_025), 0x37a5_165b);
         assert_eq!(id(Network::TestNetwork, 4_465_026), 0x7719_0ad9);
+        assert_eq!(id(Network::MainNetwork, 3_684_999), 0x7719_0ad9);
+        assert_eq!(id(Network::MainNetwork, 3_685_000), 0x42e1_3092);
+        assert_eq!(id(Network::TestNetwork, 4_725_999), 0x7719_0ad9);
+        assert_eq!(id(Network::TestNetwork, 4_726_000), 0x42e1_3092);
     }
 
     #[test]

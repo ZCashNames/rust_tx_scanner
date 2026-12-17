@@ -82,6 +82,9 @@ fn main() {
                 Ivk::Sapling(d) => println!("    Sapling (0x02)   {} bytes", d.len()),
                 Ivk::P2pkh(d) => println!("    P2PKH   (0x00)   {} bytes", d.len()),
                 Ivk::P2sh(d) => println!("    P2SH    (0x01)   {} bytes", d.len()),
+                // ZIP 273's post-quantum P2SH item; zcash_address 0.15 decodes it in a
+                // Revision 2 UIVK only (in Revision 0 it stays an unknown item).
+                Ivk::PqP2sh(r) => println!("    PQ P2SH (0x04)   {} bytes", r.as_bytes().len()),
                 Ivk::Unknown { typecode, data } => {
                     println!("    Unknown (0x{typecode:02x})   {} bytes", data.len())
                 }
