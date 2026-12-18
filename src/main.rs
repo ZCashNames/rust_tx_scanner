@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
@@ -8,6 +11,7 @@ use lightwallet_protocol::{
 };
 use tonic::codec::CompressionEncoding;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic::{Code, Status};
 
 use zcash_address::unified::{
     Address, Ufvk, Uivk, Receiver, Fvk, Ivk, Container, Encoding, Revision,
@@ -23,6 +27,146 @@ const BLOCK_FETCH_CONCURRENCY: usize = 24;
 
 /// Maximum concurrent `GetTransaction` calls issued while scanning a range.
 const TX_FETCH_CONCURRENCY: usize = 32;
+
+/// How many more times a request is sent that the node failed for a reason that passes
+/// (`is_transient()`).
+const RETRIES: u32 = 5;
+
+/// The pause before the first of them, doubled before each next one: 1, 2, 4, 8 and 16 s, 31 s in
+/// all, each with up to a quarter more at random, so that the requests of a scan do not all come
+/// back at once. A public node that limits the requests from one address (zec.rocks: "per-IP rate
+/// limit exceeded") lets them through again within that.
+#[cfg(not(test))]
+const RETRY_FIRST_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RETRY_FIRST_PAUSE: Duration = Duration::from_millis(1);
+
+/// Until when every request of this process waits before it is sent: set when the node says it gets
+/// too many from this address (`ResourceExhausted`), so that the other requests of a scan, up to
+/// `TX_FETCH_CONCURRENCY` of them at once, hold back with the one told so rather than run into the
+/// same limit one after another. One process reads one node.
+static PAUSED_UNTIL: Mutex<Option<tokio::time::Instant>> = Mutex::new(None);
+
+/// A request the node failed, and how many times it was sent (see `send()`).
+#[derive(Debug)]
+struct NodeError {
+    status: Status,
+    sent: u32,
+}
+
+impl std::fmt::Display for NodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.status)?;
+        if self.sent > 1 {
+            write!(f, " (sent {} times)", self.sent)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+/// Whether a request the node failed is worth sending again: the node gets too many requests from
+/// this address (`ResourceExhausted`), cannot take one now (`Unavailable`, `Aborted`), dropped it
+/// (`Cancelled`, `DeadlineExceeded`), or the connection went away. tonic tells a connection the
+/// node closed or broke - an HTTP/2 GOAWAY, as eu.zec.stardust.rest sends after a while, or a
+/// reset - as `Internal` or `Unknown` with the transport error as its source; the channel opens a
+/// new connection for the next request. Not what the node answered about the request itself: a
+/// transaction or block it does not have (`NotFound`), a request it refuses, an error of its own.
+fn is_transient(status: &Status) -> bool {
+    match status.code() {
+        Code::ResourceExhausted
+        | Code::Unavailable
+        | Code::Aborted
+        | Code::Cancelled
+        | Code::DeadlineExceeded => true,
+        Code::Internal | Code::Unknown => {
+            status.message().starts_with("h2 protocol error")
+                || std::error::Error::source(status)
+                    .is_some_and(|source| source.downcast_ref::<tonic::transport::Error>().is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Whether the node said it gets too many requests from this address: the only failure the probe of
+/// `connect_client()` sends its request again for, as any other means the next way to connect is
+/// to be tried.
+fn is_rate_limited(status: &Status) -> bool {
+    status.code() == Code::ResourceExhausted
+}
+
+/// Up to `max`, at random enough to spread the retries of one scan.
+fn jitter(max: Duration) -> Duration {
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let mut x = STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ nanos;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    max.mul_f64((x % 1000) as f64 / 1000.0)
+}
+
+/// Waits while the node has asked this process to hold back (`PAUSED_UNTIL`).
+async fn wait_while_paused() {
+    let until = *PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = until {
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+/// Holds back every request of this process until `until`, unless it is held longer already.
+fn pause_all_until(until: tokio::time::Instant) {
+    let mut paused = PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if paused.is_none_or(|current| current < until) {
+        *paused = Some(until);
+    }
+}
+
+/// Sends a request made by `request`, and again up to `RETRIES` times while it fails in a way
+/// `retry_on` takes for one that passes, pausing before each (`RETRY_FIRST_PAUSE`). Each try is
+/// made anew by `request`, on its own clone of the client. Without this, one request of the
+/// thousands a scan of many blocks makes, turned away by a node that limits them, failed the scan
+/// whole, and the indexer read the same blocks again on the next run, into the same limit.
+async fn send<T, F, Fut>(retry_on: fn(&Status) -> bool, mut request: F) -> Result<T, NodeError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+{
+    let mut pause = RETRY_FIRST_PAUSE;
+    let mut sent = 0;
+    loop {
+        wait_while_paused().await;
+        sent += 1;
+        match request().await {
+            Ok(response) => return Ok(response.into_inner()),
+            Err(status) if sent <= RETRIES && retry_on(&status) => {
+                let wait = pause + jitter(pause / 4);
+                if status.code() == Code::ResourceExhausted {
+                    pause_all_until(tokio::time::Instant::now() + wait);
+                }
+                tokio::time::sleep(wait).await;
+                pause *= 2;
+            }
+            Err(status) => return Err(NodeError { status, sent }),
+        }
+    }
+}
+
+/// What `gettx` says when the node did not give the transaction: "Transaction not found" only when
+/// the node answered that it does not have it (`NotFound`, as every node of the node list does).
+/// The registrar reads those words as "in no block" (`Rpc::notFound()` there), so a node that
+/// limited the request, or a connection that went away, said so before, and counted as a node
+/// that has the transaction in no block.
+fn gettx_error(tx_hash: &str, e: &NodeError) -> String {
+    if e.status.code() == Code::NotFound {
+        format!("Transaction not found: {e}")
+    } else {
+        format!("Failed to download transaction {tx_hash}: {e}")
+    }
+}
 
 /// Result entry for matched notes during scanning.
 #[derive(Clone)]
@@ -339,9 +483,16 @@ async fn connect_client(urls: Vec<String>) -> Result<CompactTxStreamerClient<Cha
             Ok(channel) => {
                 // Ask the server to gzip responses — worthwhile now that `scan` fetches every
                 // full transaction in a block range rather than a compact summary.
-                let mut client = CompactTxStreamerClient::new(channel)
+                let client = CompactTxStreamerClient::new(channel)
                     .accept_compressed(CompressionEncoding::Gzip);
-                match client.get_latest_block(ChainSpec::default()).await {
+                // A node that answers it gets too many requests from this address is connected
+                // to: asked again after a pause, rather than taken for one that cannot be reached.
+                let probe = send(is_rate_limited, || {
+                    let mut client = client.clone();
+                    async move { client.get_latest_block(ChainSpec::default()).await }
+                })
+                .await;
+                match probe {
                     Ok(_) => return Ok(client),
                     Err(e) => errors.push(format!("{url}: probe error: {e}")),
                 }
@@ -370,17 +521,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let urls = build_urls(&args.grpc);
-    let mut client = connect_client(urls).await?;
+    let client = connect_client(urls).await?;
 
     match args.command {
         Commands::Validateaddress { .. } => unreachable!(),
         Commands::Blockcount => {
-            let block = client.get_latest_block(ChainSpec::default()).await?.into_inner();
+            let block = send(is_transient, || {
+                let mut client = client.clone();
+                async move { client.get_latest_block(ChainSpec::default()).await }
+            })
+            .await?;
             println!("{}", block.height);
         }
 
         Commands::Syncstatus => {
-            let info = client.get_lightd_info(Empty {}).await?.into_inner();
+            let info = send(is_transient, || {
+                let mut client = client.clone();
+                async move { client.get_lightd_info(Empty {}).await }
+            })
+            .await?;
             let is_synced = (info.block_height.saturating_add(5) >= info.estimated_height) && info.block_height > 0;
             let result = serde_json::json!({
                 "block_height": info.block_height,
@@ -391,20 +550,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Blockhash { block_id } => {
-            let block = client.get_block(BlockId { height: block_id, hash: vec![] }).await?.into_inner();
+            let block = send(is_transient, || {
+                let mut client = client.clone();
+                async move { client.get_block(BlockId { height: block_id, hash: vec![] }).await }
+            })
+            .await?;
             println!("{}", reverse_hex(&block.hash));
         }
 
         Commands::Gettx { tx_hash } => {
-            let latest_height = client.get_latest_block(ChainSpec::default()).await?.into_inner().height;
+            let latest_height = send(is_transient, || {
+                let mut client = client.clone();
+                async move { client.get_latest_block(ChainSpec::default()).await }
+            })
+            .await?
+            .height;
 
             let mut txid_bytes = const_hex::decode(&tx_hash)
                 .map_err(|e| format!("Invalid hex transaction hash: {e}"))?;
             txid_bytes.reverse();
 
-            let raw_tx = client.get_transaction(TxFilter { hash: txid_bytes, ..Default::default() }).await
-                .map_err(|e| format!("Transaction not found: {e}"))?
-                .into_inner();
+            let raw_tx = send(is_transient, || {
+                let mut client = client.clone();
+                let filter = TxFilter { hash: txid_bytes.clone(), ..Default::default() };
+                async move { client.get_transaction(filter).await }
+            })
+            .await
+            .map_err(|e| gettx_error(&tx_hash, &e))?;
 
             let is_orphaned = raw_tx.height == u64::MAX;
             let confirmations = if raw_tx.height > 0 && raw_tx.height < u64::MAX && latest_height >= raw_tx.height {
@@ -413,11 +585,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 0
             };
 
+            // A block the node will not give is an error, not an empty hash: the registrar counts a
+            // transaction with confirmations but no block hash as one in no block.
             let block_hash = if raw_tx.height > 0 && raw_tx.height < u64::MAX {
-                match client.get_block(BlockId { height: raw_tx.height, hash: vec![] }).await {
-                    Ok(b) => reverse_hex(&b.into_inner().hash),
-                    Err(_) => String::new(),
-                }
+                let height = raw_tx.height;
+                let block = send(is_transient, || {
+                    let mut client = client.clone();
+                    async move { client.get_block(BlockId { height, hash: vec![] }).await }
+                })
+                .await
+                .map_err(|e| format!("Failed to fetch block {height} of transaction {tx_hash}: {e}"))?;
+                reverse_hex(&block.hash)
             } else {
                 String::new()
             };
@@ -470,7 +648,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let prepared_ivk = prepare_orchard_ivk(ivk, network)?;
 
             let include_all = all.unwrap_or(0) == 1;
-            let latest_height = client.get_latest_block(ChainSpec::default()).await?.into_inner().height;
+            let latest_height = send(is_transient, || {
+                let mut client = client.clone();
+                async move { client.get_latest_block(ChainSpec::default()).await }
+            })
+            .await?
+            .height;
 
             if block_count == 0 {
                 return Err("block_count must be greater than 0".into());
@@ -499,11 +682,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // (concurrently, bounded) instead of via the pruned range stream.
             let heights: Vec<u64> = (start_block..=end_block).collect();
             let mut block_fetches = futures::stream::iter(heights.iter().map(|&height| {
-                let mut client = client.clone();
+                let client = client.clone();
                 async move {
-                    client.get_block(BlockId { height, hash: vec![] }).await
-                        .map(|resp| resp.into_inner())
-                        .map_err(|e| format!("Failed to fetch block {height}: {e}"))
+                    send(is_transient, || {
+                        let mut client = client.clone();
+                        async move { client.get_block(BlockId { height, hash: vec![] }).await }
+                    })
+                    .await
+                    .map_err(|e| format!("Failed to fetch block {height}: {e}"))
                 }
             }))
             .buffer_unordered(BLOCK_FETCH_CONCURRENCY);
@@ -572,15 +758,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut tx_fetches = futures::stream::iter(tx_requests.into_iter().map(
                 |(height, index, txid)| {
-                    let mut client = client.clone();
+                    let client = client.clone();
                     async move {
-                        let filter = TxFilter { hash: txid.clone(), ..Default::default() };
-                        client.get_transaction(filter).await
-                            .map(|resp| (height, index, txid.clone(), resp.into_inner()))
-                            .map_err(|e| format!(
-                                "Failed to download transaction {}: {e}",
-                                const_hex::encode(&txid)
-                            ))
+                        let raw_tx = send(is_transient, || {
+                            let mut client = client.clone();
+                            let filter = TxFilter { hash: txid.clone(), ..Default::default() };
+                            async move { client.get_transaction(filter).await }
+                        })
+                        .await
+                        .map_err(|e| format!(
+                            "Failed to download transaction {}: {e}",
+                            const_hex::encode(&txid)
+                        ))?;
+                        Ok::<_, String>((height, index, txid, raw_tx))
                     }
                 },
             ))
@@ -990,5 +1180,107 @@ mod tests {
         assert_eq!(build_urls("testnet.zec.rocks:443")[0], "https://testnet.zec.rocks:443");
         // An explicit scheme must be honoured verbatim, not probed.
         assert_eq!(build_urls("http://example:1"), vec!["http://example:1"]);
+    }
+
+    // -- requests the node failed ------------------------------------------
+    //
+    // The statuses are the ones public nodes gave a scan of 3,911 blocks (2026-12-18):
+    // zec.rocks limits the requests from one address, eu.zec.stardust.rest closes the
+    // connection with an HTTP/2 GOAWAY, which tonic gives as `Internal`.
+
+    #[test]
+    fn passing_failures_are_sent_again() {
+        assert!(is_transient(&Status::resource_exhausted("per-IP rate limit exceeded")));
+        assert!(is_transient(&Status::internal("h2 protocol error: http2 error")));
+        assert!(is_transient(&Status::unavailable("connection refused")));
+        assert!(is_transient(&Status::cancelled("Timeout expired")));
+        assert!(is_transient(&Status::deadline_exceeded("deadline")));
+        assert!(is_transient(&Status::aborted("aborted")));
+    }
+
+    #[test]
+    fn answers_about_the_request_are_not_sent_again() {
+        assert!(!is_transient(&Status::not_found("Transaction not found in mempool or best chain")));
+        assert!(!is_transient(&Status::invalid_argument("height out of range")));
+        assert!(!is_transient(&Status::internal("GetBlock: getblock failed")));
+        assert!(!is_transient(&Status::unknown("some error of the node")));
+        assert!(!is_transient(&Status::permission_denied("denied")));
+        assert!(!is_transient(&Status::unimplemented("no such method")));
+    }
+
+    #[test]
+    fn the_probe_waits_out_a_rate_limit_only() {
+        assert!(is_rate_limited(&Status::resource_exhausted("per-IP rate limit exceeded")));
+        assert!(!is_rate_limited(&Status::unavailable("connection refused")));
+        assert!(!is_rate_limited(&Status::internal("h2 protocol error: http2 error")));
+    }
+
+    #[tokio::test]
+    async fn a_request_is_sent_again_until_it_goes_through() {
+        let calls = std::cell::Cell::new(0u32);
+        let answer = send(is_transient, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                match n {
+                    1 => Err(Status::resource_exhausted("per-IP rate limit exceeded")),
+                    2 => Err(Status::internal("h2 protocol error: http2 error")),
+                    _ => Ok(tonic::Response::new(n)),
+                }
+            }
+        })
+        .await
+        .expect("goes through on the third try");
+        assert_eq!(answer, 3);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_given_up_after_the_retries() {
+        let calls = std::cell::Cell::new(0u32);
+        let e = send(is_transient, || {
+            calls.set(calls.get() + 1);
+            async { Err::<tonic::Response<()>, _>(Status::unavailable("node down")) }
+        })
+        .await
+        .expect_err("never goes through");
+        assert_eq!(calls.get(), RETRIES + 1);
+        assert_eq!(e.sent, RETRIES + 1);
+        assert_eq!(e.status.code(), Code::Unavailable);
+        assert!(e.to_string().ends_with(&format!(" (sent {} times)", RETRIES + 1)));
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_the_request_is_not_sent_again() {
+        let calls = std::cell::Cell::new(0u32);
+        let e = send(is_transient, || {
+            calls.set(calls.get() + 1);
+            async { Err::<tonic::Response<()>, _>(Status::not_found("Transaction not found")) }
+        })
+        .await
+        .expect_err("not found");
+        assert_eq!(calls.get(), 1);
+        // Sent once, it reads as before: the registrar matches on the status text.
+        assert!(!e.to_string().contains("sent"));
+    }
+
+    #[test]
+    fn gettx_says_not_found_only_of_a_transaction_the_node_lacks() {
+        let tx = "ab".repeat(32);
+        let lacks = NodeError { status: Status::not_found("transaction not found"), sent: 1 };
+        assert!(gettx_error(&tx, &lacks).starts_with("Transaction not found: "));
+        let limited = NodeError { status: Status::resource_exhausted("per-IP rate limit exceeded"), sent: 6 };
+        let said = gettx_error(&tx, &limited);
+        assert!(!said.contains("Transaction not found"));
+        assert!(said.starts_with(&format!("Failed to download transaction {tx}: ")));
+    }
+
+    #[test]
+    fn jitter_stays_within_its_bound() {
+        let max = Duration::from_millis(250);
+        for _ in 0..1000 {
+            assert!(jitter(max) <= max);
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
     }
 }

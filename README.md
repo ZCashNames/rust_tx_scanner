@@ -77,6 +77,21 @@ Check an address the way the zNS circuit would:
 rust_tx_scanner validateaddress u1...
 ```
 
+### Busy nodes
+
+A scan of many blocks sends thousands of requests, up to 32 at a time. Public nodes turn
+some away: zec.rocks answers "per-IP rate limit exceeded" (`ResourceExhausted`), and
+eu.zec.stardust.rest closes the connection after a while (an HTTP/2 GOAWAY). Since 0.1.4
+such a request is sent again, up to 5 more times, after 1, 2, 4, 8 and 16 seconds (each
+with up to a quarter more at random). A rate limit also holds back every other request of
+the scan for that long. An answer about the request itself, such as a transaction or block
+the node does not have (`NotFound`), is not retried. When all the tries fail, the error
+says how many times the request was sent.
+
+`gettx` says "Transaction not found" only when the node answered that it does not have the
+transaction. The zNS registrar reads those words as "not in a block on this node"; before
+0.1.4 a node that refused the request said them as well.
+
 ## Viewing keys
 
 A **UIVK** (`uivk1…`) reveals only notes *received*. A **UFVK** (`uview1…`) additionally
@@ -126,9 +141,9 @@ cargo test
 
 The suite covers ZIP-302 memo decoding (text, "no memo", reserved and binary forms,
 embedded NULs, trailing padding), network parsing, block-height narrowing, endpoint URL
-derivation, and the address-validation gate — including a cross-check of every case in the
-prover's shared `ua_corpus.json`, so this tool's address rule cannot drift from the rule
-the zNS circuit enforces. That check is skipped with a notice if the prover checkout is
+derivation, which node errors are retried and how often, and the address-validation
+gate — including a cross-check of every case in the prover's shared `ua_corpus.json`, so
+this tool's address rule cannot drift from the rule the zNS circuit enforces. That check is skipped with a notice if the prover checkout is
 not beside this one.
 
 ## License
