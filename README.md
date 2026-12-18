@@ -56,12 +56,12 @@ which is indistinguishable from "no payments arrived".
 
 | Command | Arguments | Purpose |
 |:---|:---|:---|
-| `scan` | `<START_BLOCK> <BLOCK_COUNT> [ALL]` | Scan a range for notes the key can decrypt. `ALL=1` also emits blocks with no matches. |
+| `scan` | `<START_BLOCK> <BLOCK_COUNT> [ALL]` | Scan a range for notes the key can decrypt. `ALL=1` also emits blocks with no matches. A range that ends one or two blocks past the node's newest block waits up to 10 s for them (see [Nodes of several servers](#nodes-of-several-servers)). |
 | `validateaddress` | `<ADDRESS>` | Prints `true`/`false` — is this a valid Orchard Unified Address (`u1…`, ZIP 316 Revision 0, lowercase) on this network? |
 | `gettx` | `<TX_HASH>` | Fetch one transaction; decrypts its notes when `--ivk` is given. |
 | `blockhash` | `<BLOCK_ID>` | Block hash at a height. |
 | `blockcount` | — | Current chain tip. |
-| `syncstatus` | — | Endpoint sync state. |
+| `syncstatus` | — | Endpoint sync state: the newest block it serves, its estimate of the chain's height, and whether it is synced (at most about 6 minutes of blocks behind that estimate: 5 blocks before NU7, 15 since). |
 
 ### Examples
 
@@ -91,6 +91,19 @@ says how many times the request was sent.
 `gettx` says "Transaction not found" only when the node answered that it does not have the
 transaction. The zNS registrar reads those words as "not in a block on this node"; before
 0.1.4 a node that refused the request said them as well.
+
+### Nodes of several servers
+
+One public node can be several servers behind one address (zec.rocks), and they get each
+new block a few seconds apart. A block one call of the scanner was told of (`blockcount`,
+`syncstatus`) may then be one that the server the next call lands on does not have yet.
+Since 0.1.5 a `scan` that ends one or two blocks past the newest block the node gives asks
+the node for its newest block again every second, for up to 10 seconds, before it fails
+("Requested end block ... exceeds latest blockchain height"). A block of the range that a
+server answers it does not have yet (`OutOfRange`, `NotFound`) is asked for again, like a
+request turned away. `gettx` gives a transaction in a block newer than the newest the node
+gives with no block hash and no confirmations, as a moment before, instead of failing on
+that block.
 
 ## Viewing keys
 
@@ -141,10 +154,11 @@ cargo test
 
 The suite covers ZIP-302 memo decoding (text, "no memo", reserved and binary forms,
 embedded NULs, trailing padding), network parsing, block-height narrowing, endpoint URL
-derivation, which node errors are retried and how often, and the address-validation
-gate — including a cross-check of every case in the prover's shared `ua_corpus.json`, so
-this tool's address rule cannot drift from the rule the zNS circuit enforces. That check is skipped with a notice if the prover checkout is
-not beside this one.
+derivation, which node errors are retried and how often, the wait for a block a server
+does not have yet, the sync state, and the address-validation gate — including a
+cross-check of every case in the prover's shared `ua_corpus.json`, so this tool's
+address rule cannot drift from the rule the zNS circuit enforces. That check is skipped
+with a notice if the prover checkout is not beside this one.
 
 ## License
 

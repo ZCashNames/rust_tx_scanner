@@ -18,7 +18,7 @@ use zcash_address::unified::{
 };
 use orchard::keys::{PreparedIncomingViewingKey, Scope, FullViewingKey, IncomingViewingKey};
 use orchard::note_encryption::IronwoodDomain;
-use zcash_protocol::consensus::{BranchId, BlockHeight, Network, Parameters};
+use zcash_protocol::consensus::{pow_target_spacing, BranchId, BlockHeight, Network, Parameters};
 use zcash_primitives::transaction::Transaction;
 use zcash_note_encryption::try_note_decryption;
 
@@ -46,6 +46,23 @@ const RETRY_FIRST_PAUSE: Duration = Duration::from_millis(1);
 /// `TX_FETCH_CONCURRENCY` of them at once, hold back with the one told so rather than run into the
 /// same limit one after another. One process reads one node.
 static PAUSED_UNTIL: Mutex<Option<tokio::time::Instant>> = Mutex::new(None);
+
+/// How many blocks past the newest one the node gives (`GetLatestBlock`) a `scan` may end at, waiting
+/// for them. One public node can be several servers behind one address (zec.rocks), which get each
+/// block a few seconds apart: a block one call of the scanner was told of may be one the server the
+/// next call lands on does not have yet. The indexer and the registrar scan the newest block
+/// `syncstatus` or `blockcount` named a moment before, and 4 of 103 such scans of zec.rocks failed
+/// ("Requested end block … exceeds latest blockchain height", 2026-12-18); 13 of 229 `blockcount`
+/// calls in a row there named a block lower than the call before, for 2.5 to 6 s after a new block.
+const TIP_SLACK_BLOCKS: u64 = 2;
+
+/// How many times a `scan` asks the node again for its newest block while it waits for those blocks,
+/// one `TIP_POLL` apart: 10 s, past the 6 s the servers of zec.rocks were seen apart.
+const TIP_POLLS: u32 = 10;
+#[cfg(not(test))]
+const TIP_POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const TIP_POLL: Duration = Duration::from_millis(1);
 
 /// A request the node failed, and how many times it was sent (see `send()`).
 #[derive(Debug)]
@@ -168,6 +185,55 @@ fn gettx_error(tx_hash: &str, e: &NodeError) -> String {
     }
 }
 
+/// Whether a block no newer than the newest the node said it gives, which the node then did not give,
+/// is worth asking for again: as `is_transient()`, or the server the request landed on does not have
+/// it yet (`TIP_SLACK_BLOCKS`). It says so as `OutOfRange` ("block N is newer than the latest block",
+/// zec.rocks and eu.zec.stardust.rest) or `NotFound` ("block N is not in the index", zec.global).
+fn is_transient_for_served_block(status: &Status) -> bool {
+    is_transient(status) || matches!(status.code(), Code::OutOfRange | Code::NotFound)
+}
+
+/// The newest block the node gives (`GetLatestBlock`).
+async fn get_latest_height(client: &CompactTxStreamerClient<Channel>) -> Result<u64, NodeError> {
+    let block = send(is_transient, || {
+        let mut client = client.clone();
+        async move { client.get_latest_block(ChainSpec::default()).await }
+    })
+    .await?;
+    Ok(block.height)
+}
+
+/// The newest block the node gives, waited for until it reaches `wanted`: when `latest`, the node's
+/// answer a moment ago, is below `wanted` by at most `TIP_SLACK_BLOCKS`, the node is asked again
+/// (`ask`) up to `TIP_POLLS` times, `TIP_POLL` apart; otherwise `latest` is taken as it is. The
+/// highest answer counts: a server of the node that has a block shows that the node has it.
+async fn wait_for_tip<F, Fut>(wanted: u64, mut latest: u64, mut ask: F) -> Result<u64, NodeError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<u64, NodeError>>,
+{
+    if latest >= wanted || wanted - latest > TIP_SLACK_BLOCKS {
+        return Ok(latest);
+    }
+    for _ in 0..TIP_POLLS {
+        tokio::time::sleep(TIP_POLL).await;
+        latest = latest.max(ask().await?);
+        if latest >= wanted {
+            break;
+        }
+    }
+    Ok(latest)
+}
+
+/// The block `gettx` names a transaction of `tx_height` in, the newest block the node gives being
+/// `latest_height`: none for one in no block (0, in the mempool; `u64::MAX`, orphaned), nor for one
+/// in a block newer than that. Such a block has just come, and the server asked for it may not have
+/// it yet (`TIP_SLACK_BLOCKS`): the transaction is given with no block and no confirmations, as it
+/// was a moment before, and the next call finds it in its block.
+fn served_block(tx_height: u64, latest_height: u64) -> Option<u64> {
+    (tx_height > 0 && tx_height < u64::MAX && tx_height <= latest_height).then_some(tx_height)
+}
+
 /// Result entry for matched notes during scanning.
 #[derive(Clone)]
 struct ScanNote {
@@ -210,6 +276,40 @@ fn parse_network(name: &str) -> Result<Network, Box<dyn std::error::Error>> {
         )
         .into()),
     }
+}
+
+/// How long a node may go without a new block and still count as synced (`syncstatus`): the 5
+/// blocks of 75 s it was given until NU7.
+const SYNC_TOLERANCE: Duration = Duration::from_secs(5 * 75);
+
+/// How many blocks a node at `height` may be below its estimate of the chain's height and still
+/// count as synced: `SYNC_TOLERANCE` in blocks of that height's target spacing, 5 before NU7 and 15
+/// since (25 s blocks). The estimate lightwalletd gives grows by about one block for each 25 s since
+/// the newest block, alike on every node (measured on five public nodes, 2026-12-18). A fixed 5
+/// blocks, about two minutes since NU7, made every node "not synced" at once whenever a block took a
+/// little longer than that, a few times a day.
+fn sync_tolerance_blocks(network: &Network, height: BlockHeight) -> u64 {
+    let spacing = pow_target_spacing(network, height).as_secs().max(1);
+    SYNC_TOLERANCE.as_secs().div_ceil(spacing)
+}
+
+/// What `syncstatus` says: the newest block the node serves, and whether it is synced.
+///
+/// The newest block is the lower of the full node's height (`GetLightdInfo`) and the newest block
+/// lightwalletd gives (`GetLatestBlock`): one the node gives, whatever height the full node has
+/// reached. The indexer and the registrar then scan that block to see how old it is, in a call of
+/// the scanner of its own, which may land on another server of the node, one that does not have the
+/// block yet: that `scan` waits for it (`TIP_SLACK_BLOCKS`).
+fn sync_status(
+    network: &Network,
+    node_height: u64,
+    served_height: u64,
+    estimated_height: u64,
+) -> Result<(u64, bool), Box<dyn std::error::Error>> {
+    let block_height = node_height.min(served_height);
+    let tolerance = sync_tolerance_blocks(network, to_block_height(block_height)?);
+    let is_synced = block_height > 0 && block_height.saturating_add(tolerance) >= estimated_height;
+    Ok((block_height, is_synced))
 }
 
 /// Narrows a block height to the `u32` a `BlockHeight` holds, erroring rather than
@@ -526,12 +626,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         Commands::Validateaddress { .. } => unreachable!(),
         Commands::Blockcount => {
-            let block = send(is_transient, || {
-                let mut client = client.clone();
-                async move { client.get_latest_block(ChainSpec::default()).await }
-            })
-            .await?;
-            println!("{}", block.height);
+            println!("{}", get_latest_height(&client).await?);
         }
 
         Commands::Syncstatus => {
@@ -540,9 +635,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 async move { client.get_lightd_info(Empty {}).await }
             })
             .await?;
-            let is_synced = (info.block_height.saturating_add(5) >= info.estimated_height) && info.block_height > 0;
+            let served_height = get_latest_height(&client).await?;
+            let (block_height, is_synced) =
+                sync_status(&network, info.block_height, served_height, info.estimated_height)?;
             let result = serde_json::json!({
-                "block_height": info.block_height,
+                "block_height": block_height,
                 "estimated_height": info.estimated_height,
                 "is_synced": is_synced,
             });
@@ -559,12 +656,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Gettx { tx_hash } => {
-            let latest_height = send(is_transient, || {
-                let mut client = client.clone();
-                async move { client.get_latest_block(ChainSpec::default()).await }
-            })
-            .await?
-            .height;
+            let latest_height = get_latest_height(&client).await?;
 
             let mut txid_bytes = const_hex::decode(&tx_hash)
                 .map_err(|e| format!("Invalid hex transaction hash: {e}"))?;
@@ -579,17 +671,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| gettx_error(&tx_hash, &e))?;
 
             let is_orphaned = raw_tx.height == u64::MAX;
-            let confirmations = if raw_tx.height > 0 && raw_tx.height < u64::MAX && latest_height >= raw_tx.height {
-                latest_height - raw_tx.height + 1
-            } else {
-                0
-            };
+            let served = served_block(raw_tx.height, latest_height);
+            let confirmations = served.map_or(0, |height| latest_height - height + 1);
 
             // A block the node will not give is an error, not an empty hash: the registrar counts a
             // transaction with confirmations but no block hash as one in no block.
-            let block_hash = if raw_tx.height > 0 && raw_tx.height < u64::MAX {
-                let height = raw_tx.height;
-                let block = send(is_transient, || {
+            let block_hash = if let Some(height) = served {
+                let block = send(is_transient_for_served_block, || {
                     let mut client = client.clone();
                     async move { client.get_block(BlockId { height, hash: vec![] }).await }
                 })
@@ -648,18 +736,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let prepared_ivk = prepare_orchard_ivk(ivk, network)?;
 
             let include_all = all.unwrap_or(0) == 1;
-            let latest_height = send(is_transient, || {
-                let mut client = client.clone();
-                async move { client.get_latest_block(ChainSpec::default()).await }
-            })
-            .await?
-            .height;
+            let latest_height = get_latest_height(&client).await?;
 
             if block_count == 0 {
                 return Err("block_count must be greater than 0".into());
             }
 
             let requested_end = start_block.saturating_add(block_count - 1);
+            let latest_height =
+                wait_for_tip(requested_end, latest_height, || get_latest_height(&client)).await?;
             if requested_end > latest_height {
                 return Err(format!(
                     "Requested end block {requested_end} exceeds latest blockchain height {latest_height}"
@@ -684,7 +769,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut block_fetches = futures::stream::iter(heights.iter().map(|&height| {
                 let client = client.clone();
                 async move {
-                    send(is_transient, || {
+                    send(is_transient_for_served_block, || {
                         let mut client = client.clone();
                         async move { client.get_block(BlockId { height, hash: vec![] }).await }
                     })
@@ -1273,6 +1358,120 @@ mod tests {
         let said = gettx_error(&tx, &limited);
         assert!(!said.contains("Transaction not found"));
         assert!(said.starts_with(&format!("Failed to download transaction {tx}: ")));
+    }
+
+    // -- the newest block, on a node of several servers ---------------------
+    //
+    // The answers are the ones public nodes gave for a block past their newest (2026-12-18).
+
+    /// An `ask` for `wait_for_tip()` that gives `answers` one after another, the last one again
+    /// once they are used up, and counts the calls.
+    fn answers<'a>(
+        list: &[u64],
+        calls: &'a std::cell::Cell<u32>,
+    ) -> impl FnMut() -> std::future::Ready<Result<u64, NodeError>> + 'a {
+        let list = list.to_vec();
+        move || {
+            let n = calls.get() as usize;
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(list[n.min(list.len() - 1)]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_waits_for_a_block_a_server_does_not_have_yet() {
+        let calls = std::cell::Cell::new(0u32);
+        let tip = wait_for_tip(3_689_001, 3_689_000, answers(&[3_689_000, 3_689_000, 3_689_001], &calls)).await;
+        assert_eq!(tip.unwrap(), 3_689_001);
+        assert_eq!(calls.get(), 3);
+        // Two blocks ahead, as well.
+        let calls = std::cell::Cell::new(0u32);
+        assert_eq!(wait_for_tip(3_689_002, 3_689_000, answers(&[3_689_002], &calls)).await.unwrap(), 3_689_002);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_scan_waits_no_longer_than_its_polls() {
+        let calls = std::cell::Cell::new(0u32);
+        // A server that lags keeps the highest answer of all.
+        let tip = wait_for_tip(3_689_001, 3_689_000, answers(&[3_688_999], &calls)).await;
+        assert_eq!(tip.unwrap(), 3_689_000);
+        assert_eq!(calls.get(), TIP_POLLS);
+    }
+
+    #[tokio::test]
+    async fn a_scan_does_not_wait_for_a_block_it_has_or_one_far_ahead() {
+        let calls = std::cell::Cell::new(0u32);
+        assert_eq!(wait_for_tip(3_689_000, 3_689_000, answers(&[0], &calls)).await.unwrap(), 3_689_000);
+        assert_eq!(wait_for_tip(3_688_000, 3_689_000, answers(&[0], &calls)).await.unwrap(), 3_689_000);
+        assert_eq!(wait_for_tip(3_689_003, 3_689_000, answers(&[0], &calls)).await.unwrap(), 3_689_000);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ask_for_the_newest_block_fails_the_wait() {
+        let e = wait_for_tip(3_689_001, 3_689_000, || {
+            std::future::ready(Err::<u64, _>(NodeError { status: Status::unavailable("node down"), sent: 6 }))
+        })
+        .await
+        .expect_err("the node is gone");
+        assert_eq!(e.status.code(), Code::Unavailable);
+    }
+
+    #[test]
+    fn a_block_a_server_does_not_have_yet_is_asked_again() {
+        assert!(is_transient_for_served_block(&Status::out_of_range(
+            "GetBlock: block 3689001 is newer than the latest block"
+        )));
+        assert!(is_transient_for_served_block(&Status::not_found("block 3689001 is not in the index")));
+        assert!(is_transient_for_served_block(&Status::resource_exhausted("per-IP rate limit exceeded")));
+        assert!(!is_transient_for_served_block(&Status::invalid_argument("height out of range")));
+        assert!(!is_transient_for_served_block(&Status::internal("GetBlock: getblock failed")));
+        // Of any other request, an answer about it, as before.
+        assert!(!is_transient(&Status::out_of_range("GetBlock: block 3689001 is newer than the latest block")));
+    }
+
+    #[test]
+    fn gettx_names_no_block_newer_than_the_node_gives() {
+        assert_eq!(served_block(3_689_000, 3_689_000), Some(3_689_000));
+        assert_eq!(served_block(3_688_990, 3_689_000), Some(3_688_990));
+        // In a block the node does not give yet: no block, no confirmations.
+        assert_eq!(served_block(3_689_001, 3_689_000), None);
+        // In the mempool, or orphaned.
+        assert_eq!(served_block(0, 3_689_000), None);
+        assert_eq!(served_block(u64::MAX, 3_689_000), None);
+    }
+
+    // -- syncstatus ----------------------------------------------------------
+
+    #[test]
+    fn a_node_may_lag_six_minutes_of_blocks() {
+        let nu7 = Network::MainNetwork
+            .activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu7)
+            .expect("NU7 is active on mainnet");
+        assert_eq!(sync_tolerance_blocks(&Network::MainNetwork, nu7 - 1), 5);
+        assert_eq!(sync_tolerance_blocks(&Network::MainNetwork, nu7), 15);
+        assert_eq!(sync_tolerance_blocks(&Network::MainNetwork, BlockHeight::from_u32(3_689_000)), 15);
+    }
+
+    #[test]
+    fn syncstatus_names_the_newest_block_lightwalletd_gives() {
+        let net = Network::MainNetwork;
+        // The node is a block ahead of lightwalletd: the block lightwalletd has is named.
+        assert_eq!(sync_status(&net, 3_689_002, 3_689_001, 3_689_002).unwrap(), (3_689_001, true));
+        assert_eq!(sync_status(&net, 3_689_001, 3_689_002, 3_689_002).unwrap(), (3_689_001, true));
+    }
+
+    #[test]
+    fn syncstatus_allows_fifteen_blocks_since_nu7() {
+        let net = Network::MainNetwork;
+        assert!(sync_status(&net, 3_689_000, 3_689_000, 3_689_015).unwrap().1);
+        assert!(!sync_status(&net, 3_689_000, 3_689_000, 3_689_016).unwrap().1);
+        // Before NU7, five, as before.
+        assert!(sync_status(&net, 3_000_000, 3_000_000, 3_000_005).unwrap().1);
+        assert!(!sync_status(&net, 3_000_000, 3_000_000, 3_000_006).unwrap().1);
+        // No block: not synced.
+        assert!(!sync_status(&net, 0, 0, 0).unwrap().1);
     }
 
     #[test]
