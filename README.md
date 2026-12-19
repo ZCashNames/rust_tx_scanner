@@ -101,9 +101,10 @@ Since 0.1.5 a `scan` that ends one or two blocks past the newest block the node 
 the node for its newest block again every second, for up to 10 seconds, before it fails
 ("Requested end block ... exceeds latest blockchain height"). A block of the range that a
 server answers it does not have yet (`OutOfRange`, `NotFound`) is asked for again, like a
-request turned away. `gettx` gives a transaction in a block newer than the newest the node
-gives with no block hash and no confirmations, as a moment before, instead of failing on
-that block.
+request turned away; since 0.1.6 so is a transaction of such a block (`NotFound`), as the
+coinbase transaction is in no mempool of a server that lacks the block. `gettx` gives a
+transaction in a block newer than the newest the node gives with no block hash and no
+confirmations, as a moment before, instead of failing on that block.
 
 ## Viewing keys
 

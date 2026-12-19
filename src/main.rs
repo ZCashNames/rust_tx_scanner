@@ -189,6 +189,8 @@ fn gettx_error(tx_hash: &str, e: &NodeError) -> String {
 /// is worth asking for again: as `is_transient()`, or the server the request landed on does not have
 /// it yet (`TIP_SLACK_BLOCKS`). It says so as `OutOfRange` ("block N is newer than the latest block",
 /// zec.rocks and eu.zec.stardust.rest) or `NotFound` ("block N is not in the index", zec.global).
+/// The same goes for a transaction that such a block lists: a server without the block answers
+/// `NotFound` for it, always for the coinbase transaction, which is in no mempool.
 fn is_transient_for_served_block(status: &Status) -> bool {
     is_transient(status) || matches!(status.code(), Code::OutOfRange | Code::NotFound)
 }
@@ -845,7 +847,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 |(height, index, txid)| {
                     let client = client.clone();
                     async move {
-                        let raw_tx = send(is_transient, || {
+                        // A transaction of a block the node gave: one it does not give is on a
+                        // server that lacks the block yet, as a block can be (see
+                        // `is_transient_for_served_block()`).
+                        let raw_tx = send(is_transient_for_served_block, || {
                             let mut client = client.clone();
                             let filter = TxFilter { hash: txid.clone(), ..Default::default() };
                             async move { client.get_transaction(filter).await }
@@ -1349,6 +1354,26 @@ mod tests {
         assert!(!e.to_string().contains("sent"));
     }
 
+    #[tokio::test]
+    async fn a_transaction_of_a_block_a_server_lacks_yet_is_asked_for_again() {
+        let calls = std::cell::Cell::new(0u32);
+        let answer = send(is_transient_for_served_block, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                match n {
+                    1 => Err(Status::not_found(
+                        "Transaction not found in mempool or best chain",
+                    )),
+                    _ => Ok(tonic::Response::new(n)),
+                }
+            }
+        })
+        .await
+        .expect("the next server has the block");
+        assert_eq!(answer, 2);
+    }
+
     #[test]
     fn gettx_says_not_found_only_of_a_transaction_the_node_lacks() {
         let tx = "ab".repeat(32);
@@ -1427,6 +1452,10 @@ mod tests {
         assert!(is_transient_for_served_block(&Status::resource_exhausted("per-IP rate limit exceeded")));
         assert!(!is_transient_for_served_block(&Status::invalid_argument("height out of range")));
         assert!(!is_transient_for_served_block(&Status::internal("GetBlock: getblock failed")));
+        // A transaction of such a block, which that server does not have either.
+        assert!(is_transient_for_served_block(&Status::not_found(
+            "Transaction not found in mempool or best chain"
+        )));
         // Of any other request, an answer about it, as before.
         assert!(!is_transient(&Status::out_of_range("GetBlock: block 3689001 is newer than the latest block")));
     }
